@@ -1,0 +1,389 @@
+# n8n Activity Recommendation Workflow — README
+
+## 1. Purpose of the Project
+
+This workflow was built in **n8n** to recommend suitable visitor activities in the protected area:
+
+**Sudeste Alentejano e Costa Vicentina, Portugal**
+
+The workflow collects visitor preferences through an n8n form, checks current weather, searches approved activities from Airtable, retrieves supporting contextual information from a PDF/vector database, asks an OpenAI model to produce a responsible recommendation, parses the AI output, and records the final result in an Airtable logs table.
+
+The workflow is designed to avoid inventing activities. It should use approved Airtable activities first, then PDF/RAG context as a fallback, and finally a reception fallback if neither source has enough information.
+
+---
+
+## 2. High-Level Workflow Structure
+
+The current workflow follows this general structure:
+
+```text
+n8n Form Trigger
+→ Edit Fields0
+→ HTTP Request
+→ Weather data missing?
+   → TRUE: Weather Fallback
+   → FALSE: Edit Fields1
+→ Weather Data
+→ Workflow Context
+→ Search records
+→ Activities List
+→ Pinecone Vector Store
+→ RAG context
+→ RAG Context
+→ Message a model
+→ Code in JavaScript
+→ Merge for Logs
+→ Prepare Log Record
+→ Create or update a record / Airtable Logs
+```
+
+The key design decision was to create stable intermediate nodes so that later nodes do not need to reference many older nodes directly. This reduces n8n item-pairing errors.
+
+---
+
+## 3. Main Data Sources
+
+### 3.1 Visitor Form
+
+The visitor fills out an n8n form with the following fields:
+
+| Form Field | Type | Example |
+|---|---|---|
+| Time available | Number | `5` |
+| Interests | Dropdown | `Cultural` |
+| Fitness level | Dropdown | `medium` |
+| Group type | Dropdown | `solo` |
+| Transport | Dropdown | `On foot` |
+| Language | Dropdown | `English` |
+| Accessibility Needs | Dropdown | `no` |
+| Traveling with a dog | Dropdown | `no` |
+
+
+---
+
+### 3.2 Airtable Activities Table
+
+The Airtable activities table contains approved activities.
+
+Known activity fields include:
+
+```text
+activity_name
+activity_id
+protected_area_id
+activity_type
+duration
+difficulty
+fitness_level
+family_friendly
+dog_friendly
+accessible
+transport_needed
+weather_compatibility
+avoid_conditions
+route_link
+starting_point
+biodiversity_feature
+adventure_feature
+risk_level
+packlist_notes
+source_id
+```
+
+
+---
+
+### 3.3 Weather API
+
+Weather data comes from an HTTP Request node, using Open-Meteo.
+
+The HTTP Request returns full response data in this structure:
+
+```json
+{
+  "body": {
+    "latitude": 37.4375,
+    "longitude": -8.75,
+    "timezone": "P",
+    "current_weather": {
+      "time": "2026-06-18T11:30",
+      "temperature": 24.1,
+      "windspeed": 8.2,
+      "winddirection": 311,
+      "is_day": 1,
+      "weathercode": 0
+    },
+    "daily": {
+      "time": ["2026-06-18"],
+      "precipitation_sum": [0],
+      "windspeed_10m_max": [11.3]
+    }
+  },
+  "statusCode": 200,
+  "statusMessage": "OK"
+}
+```
+
+
+---
+
+### 3.4 PDF / RAG Context
+
+The workflow uses Pinecone / vector retrieval to retrieve relevant PDF context. The RAG context is used when Airtable does not return suitable approved activities and to create background information on the protected area and its valuable ressources. 
+
+The Pinecone Vector Store returned items with this structure:
+
+```json
+{
+  "document": {
+    "pageContent": "...",
+    "metadata": {
+      "source": "",
+      "loc.lines.from": 236,
+      "loc.lines.to": 242
+    }
+  },
+  "score": 0.575322151
+}
+```
+
+---
+
+## 4. Form Trigger Setup
+
+
+### Form Description
+
+```text
+Answer a few questions to find suitable activities.
+```
+
+### Form Elements
+
+| Label | Type |
+|---|---|
+| Time available (in hours) | Number |
+| Interests | Dropdown |
+| Fitness level | Dropdown |
+| Group type | Dropdown |
+| Transport | Dropdown |
+| Language | Dropdown |
+| Accessibility Needs | Dropdown |
+| Traveling with a dog | Dropdown |
+
+### Dropdown Options
+
+#### Interests
+
+Recommended improved list:
+
+```text
+Hiking
+Birdwatching
+Cycling
+Swimming
+Cultural
+Surf
+Kayaking
+Horse riding
+Boat trip
+Wildlife watching
+Other
+```
+
+
+#### Fitness level
+
+```text
+low
+medium
+high
+```
+
+#### Group type
+
+```text
+solo
+couple
+family
+group
+```
+
+#### Transport
+
+```text
+On foot
+Bike
+Car
+```
+
+#### Language
+
+```text
+English
+Portuguese
+Spanish
+```
+
+#### Accessibility Needs
+
+```text
+yes
+no
+```
+
+#### Traveling with a dog
+
+```text
+yes
+no
+```
+
+---
+
+## 5. Edit Fields0 — Normalize Visitor Input
+
+`Edit Fields0` exists to normalize the visitor form data into fields the rest of the workflow can use.
+
+Example input from the form:
+
+```json
+{
+  "Time available (in hours)": 5,
+  "Interests": "Cultural",
+  "Fitness level": "medium",
+  "Group type": "solo",
+  "Transport": "On foot",
+  "Language": "English",
+  "Accessibility Needs": "no",
+  "Traveling with a dog": "no",
+  "submittedAt": "2026-06-18T14:36:12.384+02:00"
+}
+```
+
+Current observed `Edit Fields0` output:
+
+```json
+{
+  "": "",
+  "time_available": 5,
+  "Interests": "Cultural",
+  "Fitness level": "medium",
+  "Group type": "solo",
+  "Transport": "On foot",
+  "Language": "English",
+  "Accessibility Needs": "no",
+  "Traveling with a dog": "no",
+  "submittedAt": "2026-06-18T14:36:12.384+02:00"
+}
+```
+
+---
+
+## 6. OpenAI Prompt
+
+The OpenAI node receives:
+
+```text
+visitor profile
+weather data
+approved Airtable activities
+PDF context
+decision rules
+required JSON output structure
+```
+
+
+Recommended behavior:
+
+1. If Airtable activities exist, choose from Airtable only.
+2. If Airtable activities are empty but PDF context exists, create a PDF-based suggestion.
+3. If both Airtable and PDF context are empty, return a reception fallback.
+4. Do not invent unsupported routes, booking links, operators, durations, accessibility, dog-friendliness, biodiversity facts, or safety details.
+5. Try to provide two options:
+   - `recommended_activity`
+   - `alternative_activity`
+
+Recommended output fields:
+
+```json
+{
+  "recommended_activity": "",
+  "alternative_activity": "",
+  "why_this_fits": "",
+  "biodiversity_story": "",
+  "responsible_visitor_note": "",
+  "safety_note": "",
+  "packlist": [],
+  "route_link": "",
+  "CTA": "",
+  "source_summary": "",
+  "changeability_disclaimer": ""
+}
+```
+
+---
+
+## 7. Testing Checklist
+
+Use this checklist when testing the full workflow.
+
+### Form and Visitor Data
+
+- [ ] Form submits successfully.
+- [ ] `Edit Fields0` outputs normalized keys.
+- [ ] `time_available` is a number.
+- [ ] `interests`, `fitness_level`, `group_type`, `transport`, `language`, `accessibility_needs`, and `traveling_with_dog` exist.
+
+### Weather
+
+- [ ] HTTP Request returns `statusCode: 200`.
+- [ ] Weather data is under `$json.body`.
+- [ ] IF node checks `$json.body.current_weather.temperature`.
+- [ ] Valid weather goes to `Edit Fields1`.
+- [ ] Failed weather goes to `Weather Fallback`.
+- [ ] `Weather Data` always outputs all weather fields.
+
+### Workflow Context
+
+- [ ] `Workflow Context` contains visitor data.
+- [ ] `Workflow Context` contains weather data.
+- [ ] Airtable Search node input contains both visitor and weather data.
+
+### Airtable Search
+
+- [ ] Airtable formula is valid.
+- [ ] Search limit allows multiple records.
+- [ ] Interest mapping matches Airtable activity types.
+- [ ] If no records are returned, test activity type only.
+- [ ] Check whether transport, duration, or fitness filters are too restrictive.
+
+### RAG
+
+- [ ] Pinecone returns chunks.
+- [ ] RAG code outputs non-empty `pdf_context` if chunks exist.
+- [ ] Second RAG Context node does not overwrite `pdf_context`.
+
+### OpenAI
+
+- [ ] Prompt references stable nodes/current data.
+- [ ] AI returns valid JSON only.
+- [ ] AI does not invent unsupported data.
+- [ ] AI fills `recommended_activity`.
+- [ ] AI tries to fill `alternative_activity`.
+
+### Parser
+
+- [ ] Parser reads from `output[0].content[0].text`.
+- [ ] Parser outputs one JSON object.
+- [ ] Parser throws clear error if AI output is invalid.
+
+### Logs
+
+- [ ] `Merge for Logs` combines AI output and Workflow Context.
+- [ ] `Prepare Log Record` contains all final fields.
+- [ ] Final Airtable logs node uses only `$json...`.
+- [ ] Airtable logs table receives visitor data, weather data, and recommendation data.
+
+---
+
